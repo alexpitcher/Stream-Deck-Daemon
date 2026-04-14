@@ -1,0 +1,11 @@
+# Build outputs
+bin/
+obj/
+
+# NuGet
+*.user
+*.suo
+.vs/
+
+# Claude Code local files
+.claude/
