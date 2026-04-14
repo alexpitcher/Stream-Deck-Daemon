@@ -1,7 +1,6 @@
 using System.Net.WebSockets;
 using System.Text;
 using System.Threading.Channels;
-using StreamDeckHost.Deck;
 using StreamDeckHost.Protocol;
 
 namespace StreamDeckHost.Server;
@@ -10,76 +9,92 @@ namespace StreamDeckHost.Server;
 /// Manages one WebSocket connection through its full lifecycle.
 ///
 /// State machine:
-///   Authenticating  — waiting for the first Identify message
-///   Active          — normal operation: accepting RegisterActions / StateUpdate
-///   Closed          — connection ended (either side)
+///   Authenticating — waiting for the first Identify message
+///   Active         — normal operation: accepting post-auth messages
+///   Closed         — connection ended
+///
+/// Callbacks (set before calling RunAsync):
+///   <see cref="OnAuthenticated"/>   — fired once Identify succeeds; return false to reject
+///   <see cref="OnMessageReceived"/> — fired for every message after auth (receives full ParsedMessage)
+///   <see cref="OnDisconnected"/>    — fired exactly once when session ends
+///
+/// WS-level ping/pong is handled by the OS via KeepAliveInterval set on AcceptWebSocketAsync.
 /// </summary>
 internal sealed class ClientSession
 {
-    private enum State            { Authenticating, Active, Closed }
-    private enum DisconnectReason { Unknown, Clean, Abrupt }
+    public enum SessionPhase { Authenticating, Active, Closed }
 
-    private readonly WebSocket    _ws;
-    private readonly Config       _config;
-    private readonly DeckManager  _deck;
+    private readonly WebSocket       _ws;
+    private readonly Config          _config;
     private readonly Channel<string> _sendQueue = Channel.CreateUnbounded<string>(
         new UnboundedChannelOptions { SingleReader = true });
 
-    private State            _state            = State.Authenticating;
-    private DisconnectReason _disconnectReason = DisconnectReason.Unknown;
-    private string           _clientId         = "(unknown)";
+    private SessionPhase _phase    = SessionPhase.Authenticating;
+    private string       _clientId = "(unknown)";
+    private bool         _cleanClose;
 
-    public ClientSession(WebSocket ws, Config config, DeckManager deck)
+    // ── Public surface ────────────────────────────────────────────────────────
+
+    /// <summary>The authenticated client_id. Valid only after <see cref="OnAuthenticated"/> fires.</summary>
+    public string ClientId => _clientId;
+
+    public SessionPhase Phase => _phase;
+
+    /// <summary>
+    /// Fired when Identify is validated. Return true to accept; false to reject (session closes).
+    /// </summary>
+    public Func<string, Task<bool>>? OnAuthenticated;
+
+    /// <summary>
+    /// Fired for each message received after authentication.
+    /// Passes the full parsed envelope so the owner can use req_id for error correlation.
+    /// </summary>
+    public Func<string, ParsedMessage, Task>? OnMessageReceived;
+
+    /// <summary>Fired exactly once when the session ends. bool = wasClean.</summary>
+    public event Action<bool>? OnDisconnected;
+
+    public ClientSession(WebSocket ws, Config config)
     {
         _ws     = ws;
         _config = config;
-        _deck   = deck;
     }
 
-    /// <summary>
-    /// Thread-safe. Enqueues a JSON string to be sent to the client.
-    /// Safe to call from DeckManager's HID thread.
-    /// </summary>
+    /// <summary>Thread-safe. Enqueues a JSON string to be sent to the client.</summary>
     public void EnqueueMessage(string json) =>
         _sendQueue.Writer.TryWrite(json);
 
-    /// <summary>
-    /// Runs the session until the WebSocket closes or <paramref name="ct"/> is cancelled.
-    /// Starts two concurrent loops: one for reading, one for writing.
-    /// </summary>
+    /// <summary>Runs the session until the WebSocket closes or <paramref name="ct"/> is cancelled.</summary>
     public async Task RunAsync(CancellationToken ct)
     {
-        var sendTask = SendLoopAsync(ct);
-        var recvTask = ReceiveLoopAsync(ct);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bool wasClean = false;
 
-        await Task.WhenAny(sendTask, recvTask);
+        var sendTask = SendLoopAsync(linkedCts.Token);
+        var recvTask = ReceiveLoopAsync(linkedCts.Token);
 
-        // One loop ended — shut everything down.
-        _sendQueue.Writer.TryComplete();
-        var wasActive = _state == State.Active;
-        _state = State.Closed;
-
-        if (_ws.State == WebSocketState.Open)
+        try
         {
-            try { await _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); }
-            catch { /* best-effort */ }
+            await Task.WhenAny(sendTask, recvTask);
         }
-
-        if (wasActive)
+        finally
         {
-            switch (_disconnectReason)
+            linkedCts.Cancel();
+            _sendQueue.Writer.TryComplete();
+            wasClean = _cleanClose;
+            _phase   = SessionPhase.Closed;
+
+            if (_ws.State == WebSocketState.Open || _ws.State == WebSocketState.CloseReceived)
             {
-                case DisconnectReason.Clean:
-                    _deck.ReleaseClient(_clientId);
-                    break;
-                default: // Abrupt or Unknown (e.g. server-side cancel)
-                    _deck.GreyOutClient(_clientId);
-                    break;
+                try { await _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); }
+                catch { /* best-effort */ }
             }
+
+            try { await Task.WhenAll(sendTask, recvTask); }
+            catch { /* surface nothing */ }
         }
 
-        // Await both to surface any exceptions.
-        await Task.WhenAll(sendTask, recvTask).ConfigureAwait(false);
+        OnDisconnected?.Invoke(wasClean);
     }
 
     // ── Receive loop ──────────────────────────────────────────────────────────
@@ -92,7 +107,6 @@ internal sealed class ClientSession
         {
             while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
             {
-                // Accumulate frames until EndOfMessage — handles messages larger than the buffer.
                 using var ms = new MemoryStream();
                 WebSocketReceiveResult result;
                 do
@@ -100,7 +114,7 @@ internal sealed class ClientSession
                     result = await _ws.ReceiveAsync(buffer, ct);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
-                        _disconnectReason = DisconnectReason.Clean;
+                        _cleanClose = true;
                         Console.WriteLine($"[{_clientId}] Client closed connection cleanly.");
                         return;
                     }
@@ -118,44 +132,60 @@ internal sealed class ClientSession
         catch (OperationCanceledException) { }
         catch (WebSocketException ex) when (ex.WebSocketErrorCode == WebSocketError.ConnectionClosedPrematurely)
         {
-            _disconnectReason = DisconnectReason.Abrupt;
             Console.WriteLine($"[{_clientId}] Client disconnected abruptly (no close frame).");
         }
         catch (WebSocketException ex)
         {
-            _disconnectReason = DisconnectReason.Abrupt;
+            // Includes ping timeout when KeepAliveInterval fires and no pong is received.
             Console.WriteLine($"[{_clientId}] WebSocket error: {ex.WebSocketErrorCode} — {ex.Message}");
         }
     }
 
     private async Task HandleMessageAsync(string json)
     {
-        object? msg;
-        try { msg = MessageParser.Parse(json); }
+        ParsedMessage? parsed;
+        try { parsed = MessageParser.Parse(json); }
         catch (Exception ex)
         {
             Console.WriteLine($"[{_clientId}] JSON parse error: {ex.Message}");
-            EnqueueMessage(Msg.Error("parse_error", "Invalid JSON"));
+            EnqueueMessage(Msg.Error(null, null, Msg.ErrParseError, "Invalid JSON"));
             return;
         }
 
-        switch (_state)
+        switch (_phase)
         {
-            case State.Authenticating:
-                await HandleAuthenticatingAsync(msg, json);
+            case SessionPhase.Authenticating:
+                await HandleAuthenticatingAsync(parsed);
                 break;
-            case State.Active:
-                HandleActive(msg);
+
+            case SessionPhase.Active:
+                if (parsed is null || parsed.Payload is null)
+                {
+                    EnqueueMessage(Msg.Error(_clientId, parsed?.ReqId, Msg.ErrUnknownType, "Unrecognised message type"));
+                    return;
+                }
+                if (OnMessageReceived is { } handler)
+                    await handler(_clientId, parsed);
                 break;
         }
     }
 
-    private async Task HandleAuthenticatingAsync(object? msg, string raw)
+    private async Task HandleAuthenticatingAsync(ParsedMessage? parsed)
     {
-        if (msg is not IdentifyMsg identify)
+        // Must be an Identify with token in payload.
+        if (parsed is null || parsed.Payload is not IdentifyPayload identify)
         {
-            EnqueueMessage(Msg.Error("auth_failed", "First message must be Identify"));
-            // Give the send loop a moment to flush before closing.
+            EnqueueMessage(Msg.Error(null, parsed?.ReqId, Msg.ErrAuthFailed, "First message must be Identify"));
+            await Task.Delay(200);
+            _sendQueue.Writer.TryComplete();
+            return;
+        }
+
+        // client_id is a top-level envelope field.
+        var clientId = parsed.ClientId;
+        if (string.IsNullOrWhiteSpace(clientId))
+        {
+            EnqueueMessage(Msg.Error(null, parsed.ReqId, Msg.ErrAuthFailed, "client_id is required in the envelope"));
             await Task.Delay(200);
             _sendQueue.Writer.TryComplete();
             return;
@@ -163,40 +193,23 @@ internal sealed class ClientSession
 
         if (identify.Token != _config.Psk)
         {
-            Console.WriteLine($"[{identify.ClientId}] Auth failed — wrong token.");
-            EnqueueMessage(Msg.Error("auth_failed", "Invalid token"));
+            Console.WriteLine($"[{clientId}] Auth failed — wrong token.");
+            EnqueueMessage(Msg.Error(null, parsed.ReqId, Msg.ErrAuthFailed, "Invalid token"));
             await Task.Delay(200);
             _sendQueue.Writer.TryComplete();
             return;
         }
 
-        _clientId = identify.ClientId;
-        _state    = State.Active;
-        _deck.SetActiveSession(this);
+        _clientId = clientId;
+        _phase    = SessionPhase.Active;
 
         Console.WriteLine($"[{_clientId}] Authenticated.");
-        EnqueueMessage(Msg.IdentifyAck("ok"));
-    }
 
-    private void HandleActive(object? msg)
-    {
-        switch (msg)
+        if (OnAuthenticated is { } authHandler)
         {
-            case RegisterActionsMsg reg:
-                Console.WriteLine($"[{_clientId}] RegisterActions ({reg.Actions.Length} buttons)");
-                _deck.Register(_clientId, reg.Actions);
-                break;
-
-            case StateUpdateMsg update:
-                var imageData = update.ImageBase64 is { } b64 ? Convert.FromBase64String(b64) : null;
-                var desc      = imageData is not null ? "image" : $"'{update.Label}'";
-                Console.WriteLine($"[{_clientId}] StateUpdate  {update.ButtonId} → {desc}");
-                _deck.UpdateKey(_clientId, update.ButtonId, update.Label, imageData);
-                break;
-
-            case null:
-                EnqueueMessage(Msg.Error("unknown_type", "Unrecognised message type"));
-                break;
+            bool accepted = await authHandler(_clientId);
+            if (!accepted)
+                _sendQueue.Writer.TryComplete();
         }
     }
 
@@ -209,7 +222,6 @@ internal sealed class ClientSession
             await foreach (var json in _sendQueue.Reader.ReadAllAsync(ct))
             {
                 if (_ws.State != WebSocketState.Open) break;
-
                 var bytes = Encoding.UTF8.GetBytes(json);
                 await _ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct);
             }

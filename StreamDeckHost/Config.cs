@@ -1,7 +1,7 @@
 namespace StreamDeckHost;
 
 /// <summary>
-/// Runtime configuration read from environment variables at startup.
+/// Runtime configuration. Env vars take priority; host-settings.json fills any unset values.
 /// </summary>
 internal sealed class Config
 {
@@ -11,9 +11,18 @@ internal sealed class Config
     /// <summary>TCP port the WebSocket server listens on. Default: 8765.</summary>
     public int Port { get; }
 
+    /// <summary>Seconds before a tombstoned client's slots are released. Default: 30.</summary>
+    public int TombstoneTimeoutSeconds { get; init; } = 30;
+
+    /// <summary>Seconds between WebSocket Ping frames. Default: 10.</summary>
+    public int PingIntervalSeconds { get; init; } = 10;
+
+    /// <summary>Seconds to wait for a Pong before treating the client as abruptly disconnected. Default: 5.</summary>
+    public int PingTimeoutSeconds { get; init; } = 5;
+
     private Config(string psk, int port)
     {
-        Psk = psk;
+        Psk  = psk;
         Port = port;
     }
 
@@ -42,5 +51,19 @@ internal sealed class Config
         }
 
         return new Config(psk!.Trim(), port);
+    }
+
+    /// <summary>
+    /// Apply values from <paramref name="settings"/> for any field not already overridden by env vars.
+    /// Returns a new Config with the merged values.
+    /// </summary>
+    public Config MergeSettings(Persistence.Models.HostSettings settings)
+    {
+        return new Config(Psk, Port)
+        {
+            TombstoneTimeoutSeconds = settings.TombstoneTimeoutSeconds,
+            PingIntervalSeconds     = settings.PingIntervalSeconds,
+            PingTimeoutSeconds      = settings.PingTimeoutSeconds,
+        };
     }
 }

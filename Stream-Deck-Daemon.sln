@@ -1,8 +1,10 @@
-Microsoft Visual Studio Solution File, Format Version 12.00
+﻿Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.5.2.0
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "StreamDeckHost", "StreamDeckHost\StreamDeckHost.csproj", "{D1CBC2E3-DF81-790E-2067-A21B42F3C913}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "StreamDeckHost.Tests", "StreamDeckHost.Tests\StreamDeckHost.Tests.csproj", "{E61BFBE9-DE84-4240-9F86-C19FEAA86581}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -14,6 +16,10 @@ Global
 		{D1CBC2E3-DF81-790E-2067-A21B42F3C913}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{D1CBC2E3-DF81-790E-2067-A21B42F3C913}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{D1CBC2E3-DF81-790E-2067-A21B42F3C913}.Release|Any CPU.Build.0 = Release|Any CPU
+		{E61BFBE9-DE84-4240-9F86-C19FEAA86581}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{E61BFBE9-DE84-4240-9F86-C19FEAA86581}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{E61BFBE9-DE84-4240-9F86-C19FEAA86581}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{E61BFBE9-DE84-4240-9F86-C19FEAA86581}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

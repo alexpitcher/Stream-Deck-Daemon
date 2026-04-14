@@ -1,4 +1,4 @@
-// Minimal Phase 1 test client — exercises text labels AND image rendering.
+// Minimal Phase 2A test client — exercises the canonical envelope format.
 // Usage: dotnet run --project TestClient [host] [port]
 // Token: read from SDHOST_PSK env var.
 
@@ -9,10 +9,11 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-var host  = args.ElementAtOrDefault(0) ?? "localhost";
-var port  = args.ElementAtOrDefault(1) ?? "8765";
-var token = Environment.GetEnvironmentVariable("SDHOST_PSK") ?? "secret";
-var url   = new Uri($"ws://{host}:{port}/");
+var host     = args.ElementAtOrDefault(0) ?? "localhost";
+var port     = args.ElementAtOrDefault(1) ?? "8765";
+var token    = Environment.GetEnvironmentVariable("SDHOST_PSK") ?? "secret";
+var clientId = "test-client-1";
+var url      = new Uri($"ws://{host}:{port}/");
 
 Console.WriteLine("=== Stream Deck Test Client ===");
 Console.WriteLine($"Connecting to {url} ...");
@@ -26,13 +27,22 @@ Console.WriteLine("Connected.");
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-async Task Send(object payload)
+// Send a message using the canonical envelope:
+//   { "v":1, "type":"...", "client_id":"...", "payload":{} }
+async Task Send(string type, object payload, string? reqId = null)
 {
-    var json  = JsonSerializer.Serialize(payload);
+    var envelope = new
+    {
+        v         = 1,
+        type,
+        client_id = clientId,
+        req_id    = reqId,
+        payload,
+    };
+    var json  = JsonSerializer.Serialize(envelope);
     var bytes = Encoding.UTF8.GetBytes(json);
     await ws.SendAsync(bytes, WebSocketMessageType.Text, true, cts.Token);
-    // Truncate long messages (image payloads) in the log.
-    Console.WriteLine(json.Length > 120 ? $"  → {json[..120]}…" : $"  → {json}");
+    Console.WriteLine(json.Length > 140 ? $"  → {json[..140]}…" : $"  → {json}");
 }
 
 async Task<string?> Receive()
@@ -51,7 +61,7 @@ async Task<string?> Receive()
     return ms.Length == 0 ? null : Encoding.UTF8.GetString(ms.ToArray());
 }
 
-// ── generate a test image (red recording dot on dark background) ──────────────
+// ── generate a test image (red recording dot) ─────────────────────────────────
 
 static string MakeRecImage()
 {
@@ -59,13 +69,10 @@ static string MakeRecImage()
     using var g   = Graphics.FromImage(bmp);
     g.Clear(Color.FromArgb(20, 30, 60));
     g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-    // Red recording dot
     g.FillEllipse(Brushes.Red, 16, 16, 40, 40);
-    // White "REC" text below
     using var font   = new Font("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Point);
     using var format = new StringFormat { Alignment = StringAlignment.Center };
     g.DrawString("REC", font, Brushes.White, new RectangleF(0, 56, 72, 14), format);
-
     using var ms = new MemoryStream();
     bmp.Save(ms, ImageFormat.Png);
     return Convert.ToBase64String(ms.ToArray());
@@ -75,7 +82,7 @@ var recImage = MakeRecImage();
 
 // ── 1. Identify ───────────────────────────────────────────────────────────────
 
-await Send(new { type = "Identify", client_id = "test-client-1", token });
+await Send("Identify", new { token });
 
 // ── receive loop ──────────────────────────────────────────────────────────────
 
@@ -90,19 +97,21 @@ try
 
         Console.WriteLine($"  ← {raw}");
 
-        var doc  = JsonNode.Parse(raw);
-        var type = doc?["type"]?.GetValue<string>();
+        var doc     = JsonNode.Parse(raw);
+        var msgType = doc?["type"]?.GetValue<string>();
+        var payload = doc?["payload"];
 
-        switch (type)
+        switch (msgType)
         {
             case "IdentifyAck":
-                if (doc?["status"]?.GetValue<string>() == "ok")
+                if (payload?["status"]?.GetValue<string>() == "ok")
                 {
-                    Console.WriteLine("Authenticated.");
-                    // btn_mute and btn_stop use text labels; btn_rec uses an image.
-                    await Send(new
+                    var keyCount = payload?["deck"]?["key_count"];
+                    var model    = payload?["deck"]?["model"];
+                    Console.WriteLine($"Authenticated. Hardware: {model} ({keyCount} keys)");
+
+                    await Send("RegisterActions", new
                     {
-                        type = "RegisterActions",
                         actions = new object[]
                         {
                             new { button_id = "btn_mute", label = "Mute" },
@@ -113,29 +122,31 @@ try
                 }
                 else
                 {
-                    Console.WriteLine($"Auth failed: {doc?["message"]}");
+                    Console.WriteLine($"Auth failed: {payload?["message"]}");
                     return 1;
                 }
                 break;
 
             case "AssignmentUpdate":
-                foreach (var a in doc?["assignments"]?.AsArray() ?? [])
+                foreach (var a in payload?["assignments"]?.AsArray() ?? [])
                     Console.WriteLine($"  Assignment: {a?["button_id"]} → slot {a?["slot"]}");
                 break;
 
             case "ActionTriggered":
-                var buttonId = doc?["button_id"]?.GetValue<string>() ?? "";
+                var buttonId = payload?["button_id"]?.GetValue<string>() ?? "";
                 Console.WriteLine($"ActionTriggered: {buttonId}");
 
                 if (buttonId == "btn_mute" && !mutedOnce)
                 {
                     mutedOnce = true;
-                    await Send(new { type = "StateUpdate", button_id = "btn_mute", label = "MUTED" });
+                    await Send("StateUpdate", new { button_id = "btn_mute", label = "MUTED" });
                 }
                 break;
 
             case "Error":
-                Console.WriteLine($"Error: {doc?["code"]} — {doc?["message"]}");
+                Console.WriteLine($"Error: {payload?["code"]} — {payload?["message"]}");
+                if (payload?["code"]?.GetValue<string>() == "superseded")
+                    return 1;
                 break;
         }
     }

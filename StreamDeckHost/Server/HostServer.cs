@@ -2,32 +2,26 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Net.WebSockets;
-using System.Text;
-using StreamDeckHost.Deck;
-using StreamDeckHost.Protocol;
+using StreamDeckHost.Sessions;
 
 namespace StreamDeckHost.Server;
 
 /// <summary>
-/// HTTP/WebSocket listener. Accepts one client at a time.
-/// A second connection while one is active receives an Error message and is closed.
+/// HTTP/WebSocket listener.
+/// Accepts all incoming connections and hands each WebSocket to <see cref="SessionManager"/>.
+/// Session-level access control (one-at-a-time, supersede, tombstone) is handled there.
 /// </summary>
 internal sealed class HostServer
 {
-    private readonly Config      _config;
-    private readonly DeckManager _deck;
+    private readonly Config         _config;
+    private readonly SessionManager _sessions;
 
-    private volatile bool _sessionActive = false;
-
-    public HostServer(Config config, DeckManager deck)
+    public HostServer(Config config, SessionManager sessions)
     {
-        _config = config;
-        _deck   = deck;
+        _config   = config;
+        _sessions = sessions;
     }
 
-    /// <summary>
-    /// Run the accept loop until <paramref name="ct"/> is cancelled.
-    /// </summary>
     public async Task RunAsync(CancellationToken ct)
     {
         using var listener = new HttpListener();
@@ -53,7 +47,7 @@ internal sealed class HostServer
             Console.WriteLine($"  ws://{ip}:{_config.Port}");
         Console.WriteLine($"  ws://localhost:{_config.Port}");
         Console.WriteLine();
-        Console.WriteLine("Waiting for a client...");
+        Console.WriteLine("Waiting for clients...");
 
         ct.Register(() => listener.Stop());
 
@@ -78,7 +72,15 @@ internal sealed class HostServer
         }
 
         HttpListenerWebSocketContext wsCtx;
-        try { wsCtx = await ctx.AcceptWebSocketAsync(subProtocol: null); }
+        try
+        {
+            // Set KeepAliveInterval so the OS sends WebSocket-level Ping frames and
+            // closes the connection if no Pong is received within the timeout window.
+            // The receive loop in ClientSession will surface this as a WebSocketException.
+            wsCtx = await ctx.AcceptWebSocketAsync(
+                subProtocol:       null,
+                keepAliveInterval: TimeSpan.FromSeconds(_config.PingIntervalSeconds));
+        }
         catch (Exception ex)
         {
             Console.WriteLine($"WebSocket upgrade failed: {ex.Message}");
@@ -86,31 +88,15 @@ internal sealed class HostServer
             return;
         }
 
-        var ws = wsCtx.WebSocket;
-
-        if (_sessionActive)
-        {
-            // Reject — one client at a time in Phase 1.
-            var error = Encoding.UTF8.GetBytes(Msg.Error("busy", "A client is already connected"));
-            await ws.SendAsync(error, WebSocketMessageType.Text, true, CancellationToken.None);
-            await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "busy", CancellationToken.None);
-            Console.WriteLine("Rejected extra connection (already have one client).");
-            return;
-        }
-
-        _sessionActive = true;
         Console.WriteLine($"Client connected from {ctx.Request.RemoteEndPoint}");
 
         try
         {
-            var session = new ClientSession(ws, _config, _deck);
-            await session.RunAsync(ct);
+            await _sessions.AcceptAsync(wsCtx.WebSocket, ct);
         }
         finally
         {
-            _sessionActive = false;
-            ws.Dispose();
-            Console.WriteLine("Client disconnected. Ready for next connection.");
+            wsCtx.WebSocket.Dispose();
         }
     }
 
