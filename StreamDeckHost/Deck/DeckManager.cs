@@ -11,16 +11,25 @@ namespace StreamDeckHost.Deck;
 /// </summary>
 internal sealed class DeckManager : IDisposable
 {
+    // Slot state — stores the current label so we can grey it out on abrupt disconnect.
+    private record SlotInfo(string ClientId, string ButtonId, string? Label);
+
     private readonly IMacroBoard _deck;
     private readonly object _lock = new();
 
-    // slot → (clientId, buttonId)
-    private readonly Dictionary<int, (string ClientId, string ButtonId)> _slotMap = new();
+    // slot → info
+    private readonly Dictionary<int, SlotInfo>              _slotMap     = new();
     // "clientId:buttonId" → slot
-    private readonly Dictionary<string, int> _buttonSlot = new();
+    private readonly Dictionary<string, int>                _buttonSlot  = new();
+    // clientId → owned slots
+    private readonly Dictionary<string, HashSet<int>>       _clientSlots = new();
+    // clientId → pending grey-out timer (abrupt disconnect)
+    private readonly Dictionary<string, CancellationTokenSource> _greyTimers = new();
 
-    private int _nextSlot = 0;
+    private int            _nextSlot      = 0;
     private ClientSession? _activeSession;
+
+    private static readonly TimeSpan GreyTimeout = TimeSpan.FromSeconds(30);
 
     public DeckManager()
     {
@@ -42,29 +51,73 @@ internal sealed class DeckManager : IDisposable
         Console.WriteLine("Deck ready.");
     }
 
-    /// <summary>
-    /// Called by ClientSession once authentication succeeds.
-    /// Key events will be routed to this session until it disconnects.
-    /// </summary>
+    /// <summary>Called by ClientSession once authentication succeeds.</summary>
     public void SetActiveSession(ClientSession session)
     {
         lock (_lock) { _activeSession = session; }
     }
 
     /// <summary>
-    /// Called by ClientSession when the connection closes.
+    /// Clean disconnect: immediately remove this client's slots and blank those keys.
     /// </summary>
-    public void ClearSession()
+    public void ReleaseClient(string clientId)
     {
         lock (_lock)
         {
+            CancelGreyTimer(clientId);
+
+            if (!_clientSlots.TryGetValue(clientId, out var slots)) return;
+
+            foreach (var slot in slots)
+            {
+                if (_slotMap.TryGetValue(slot, out var info))
+                    _buttonSlot.Remove($"{info.ClientId}:{info.ButtonId}");
+                _slotMap.Remove(slot);
+                _deck.SetKeyBitmap(slot, TextRenderer.RenderBlank());
+            }
+            _clientSlots.Remove(clientId);
+
+            if (_activeSession is not null)
+            {
+                _activeSession = null;
+            }
+
+            // If no clients remain, reset the slot counter.
+            if (_clientSlots.Count == 0) _nextSlot = 0;
+
+            Console.WriteLine($"Released {slots.Count} slot(s) for '{clientId}'. Deck ready.");
+        }
+    }
+
+    /// <summary>
+    /// Abrupt disconnect: grey out this client's buttons for <see cref="GreyTimeout"/>,
+    /// then release them if the client hasn't reconnected.
+    /// </summary>
+    public void GreyOutClient(string clientId)
+    {
+        lock (_lock)
+        {
+            CancelGreyTimer(clientId);
+
+            if (!_clientSlots.TryGetValue(clientId, out var slots)) return;
+
+            // Clear the active session so key presses don't route to a dead socket.
             _activeSession = null;
-            // Clear all assignments so the next client starts fresh.
-            _slotMap.Clear();
-            _buttonSlot.Clear();
-            _nextSlot = 0;
-            _deck.ClearKeys();
-            Console.WriteLine("Session cleared; deck reset.");
+
+            foreach (var slot in slots)
+            {
+                if (_slotMap.TryGetValue(slot, out var info))
+                    _deck.SetKeyBitmap(slot, TextRenderer.RenderGrey(info.Label));
+            }
+
+            Console.WriteLine($"Greyed out {slots.Count} slot(s) for '{clientId}' — releasing in {GreyTimeout.TotalSeconds:0}s if no reconnect.");
+
+            var cts = new CancellationTokenSource();
+            _greyTimers[clientId] = cts;
+
+            _ = Task.Delay(GreyTimeout, cts.Token)
+                    .ContinueWith(_ => ReleaseClient(clientId),
+                                  TaskContinuationOptions.OnlyOnRanToCompletion);
         }
     }
 
@@ -78,33 +131,44 @@ internal sealed class DeckManager : IDisposable
 
         lock (_lock)
         {
+            // If the client is reconnecting while greyed out, cancel the release timer.
+            CancelGreyTimer(clientId);
+
+            if (!_clientSlots.TryGetValue(clientId, out var existingSlots))
+            {
+                existingSlots = new HashSet<int>();
+                _clientSlots[clientId] = existingSlots;
+            }
+
             assignments = new AssignmentEntry[actions.Length];
 
             for (int i = 0; i < actions.Length; i++)
             {
-                var key   = $"{clientId}:{actions[i].ButtonId}";
-                var slot  = _nextSlot++;
-                _slotMap[slot]  = (clientId, actions[i].ButtonId);
-                _buttonSlot[key] = slot;
-                assignments[i]  = new AssignmentEntry(actions[i].ButtonId, slot);
+                var buttonKey = $"{clientId}:{actions[i].ButtonId}";
+                var slot      = _nextSlot++;
+                var label     = actions[i].ImageBase64 is null ? actions[i].Label : null;
+
+                _slotMap[slot]       = new SlotInfo(clientId, actions[i].ButtonId, label);
+                _buttonSlot[buttonKey] = slot;
+                existingSlots.Add(slot);
+                assignments[i] = new AssignmentEntry(actions[i].ButtonId, slot);
 
                 var bitmap = actions[i].ImageBase64 is { } b64
                     ? TextRenderer.RenderImage(Convert.FromBase64String(b64))
                     : TextRenderer.Render(actions[i].Label);
                 _deck.SetKeyBitmap(slot, bitmap);
+
                 var kind = actions[i].ImageBase64 is not null ? "image" : $"label='{actions[i].Label}'";
-                Console.WriteLine($"  Slot {slot} → {key}  {kind}");
+                Console.WriteLine($"  Slot {slot} → {buttonKey}  {kind}");
             }
         }
 
-        // Send AssignmentUpdate outside the lock (enqueue is thread-safe).
         _activeSession?.EnqueueMessage(Msg.AssignmentUpdate(assignments));
         Console.WriteLine($"Registered {actions.Length} action(s) for client '{clientId}'.");
     }
 
     /// <summary>
     /// Re-renders an existing button's key with a new label or image.
-    /// Pass <paramref name="imageData"/> to display an image; otherwise <paramref name="label"/> is used.
     /// </summary>
     public void UpdateKey(string clientId, string buttonId, string? label, byte[]? imageData = null)
     {
@@ -117,6 +181,11 @@ internal sealed class DeckManager : IDisposable
                 Console.WriteLine($"  WARN: UpdateKey — unknown button '{key}'");
                 return;
             }
+
+            // Update stored label so grey-out can show the latest text.
+            if (_slotMap.TryGetValue(slot, out var info))
+                _slotMap[slot] = info with { Label = imageData is null ? label : null };
+
             var bitmap = imageData is not null
                 ? TextRenderer.RenderImage(imageData)
                 : TextRenderer.Render(label ?? buttonId);
@@ -136,10 +205,10 @@ internal sealed class DeckManager : IDisposable
 
         lock (_lock)
         {
-            if (!_slotMap.TryGetValue(e.Key, out var identity))
-                return; // unmapped slot
+            if (!_slotMap.TryGetValue(e.Key, out var info))
+                return; // unmapped or greyed-out slot
 
-            (clientId, buttonId) = identity;
+            (clientId, buttonId) = (info.ClientId, info.ButtonId);
             session = _activeSession;
         }
 
@@ -147,6 +216,16 @@ internal sealed class DeckManager : IDisposable
 
         Console.WriteLine($"  Key {e.Key} pressed → {clientId}:{buttonId}");
         session.EnqueueMessage(Msg.ActionTriggered(clientId, buttonId));
+    }
+
+    private void CancelGreyTimer(string clientId)
+    {
+        if (_greyTimers.TryGetValue(clientId, out var cts))
+        {
+            cts.Cancel();
+            cts.Dispose();
+            _greyTimers.Remove(clientId);
+        }
     }
 
     public void Dispose()

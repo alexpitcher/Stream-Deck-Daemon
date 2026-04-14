@@ -16,7 +16,8 @@ namespace StreamDeckHost.Server;
 /// </summary>
 internal sealed class ClientSession
 {
-    private enum State { Authenticating, Active, Closed }
+    private enum State            { Authenticating, Active, Closed }
+    private enum DisconnectReason { Unknown, Clean, Abrupt }
 
     private readonly WebSocket    _ws;
     private readonly Config       _config;
@@ -24,8 +25,9 @@ internal sealed class ClientSession
     private readonly Channel<string> _sendQueue = Channel.CreateUnbounded<string>(
         new UnboundedChannelOptions { SingleReader = true });
 
-    private State  _state = State.Authenticating;
-    private string _clientId = "(unknown)";
+    private State            _state            = State.Authenticating;
+    private DisconnectReason _disconnectReason = DisconnectReason.Unknown;
+    private string           _clientId         = "(unknown)";
 
     public ClientSession(WebSocket ws, Config config, DeckManager deck)
     {
@@ -54,6 +56,7 @@ internal sealed class ClientSession
 
         // One loop ended — shut everything down.
         _sendQueue.Writer.TryComplete();
+        var wasActive = _state == State.Active;
         _state = State.Closed;
 
         if (_ws.State == WebSocketState.Open)
@@ -62,7 +65,18 @@ internal sealed class ClientSession
             catch { /* best-effort */ }
         }
 
-        _deck.ClearSession();
+        if (wasActive)
+        {
+            switch (_disconnectReason)
+            {
+                case DisconnectReason.Clean:
+                    _deck.ReleaseClient(_clientId);
+                    break;
+                default: // Abrupt or Unknown (e.g. server-side cancel)
+                    _deck.GreyOutClient(_clientId);
+                    break;
+            }
+        }
 
         // Await both to surface any exceptions.
         await Task.WhenAll(sendTask, recvTask).ConfigureAwait(false);
@@ -86,7 +100,8 @@ internal sealed class ClientSession
                     result = await _ws.ReceiveAsync(buffer, ct);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
-                        Console.WriteLine($"[{_clientId}] Client closed connection.");
+                        _disconnectReason = DisconnectReason.Clean;
+                        Console.WriteLine($"[{_clientId}] Client closed connection cleanly.");
                         return;
                     }
                     if (result.MessageType == WebSocketMessageType.Text)
@@ -101,9 +116,15 @@ internal sealed class ClientSession
             }
         }
         catch (OperationCanceledException) { }
+        catch (WebSocketException ex) when (ex.WebSocketErrorCode == WebSocketError.ConnectionClosedPrematurely)
+        {
+            _disconnectReason = DisconnectReason.Abrupt;
+            Console.WriteLine($"[{_clientId}] Client disconnected abruptly (no close frame).");
+        }
         catch (WebSocketException ex)
         {
-            Console.WriteLine($"[{_clientId}] WebSocket error: {ex.Message}");
+            _disconnectReason = DisconnectReason.Abrupt;
+            Console.WriteLine($"[{_clientId}] WebSocket error: {ex.WebSocketErrorCode} — {ex.Message}");
         }
     }
 

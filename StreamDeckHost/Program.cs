@@ -3,7 +3,14 @@ using StreamDeckHost;
 using StreamDeckHost.Deck;
 using StreamDeckHost.Server;
 
-Console.WriteLine("=== Stream Deck Host — Phase 1 ===");
+// ── Logging ───────────────────────────────────────────────────────────────────
+var logPath = Path.Combine(AppContext.BaseDirectory, "sdhost.log");
+var logWriter = new StreamWriter(logPath, append: true, System.Text.Encoding.UTF8) { AutoFlush = true };
+var tee = new TeeWriter(Console.Out, logWriter);
+Console.SetOut(tee);
+Console.SetError(tee);
+
+Console.WriteLine($"=== Stream Deck Host started {DateTime.Now:yyyy-MM-dd HH:mm:ss} ===");
 Console.WriteLine();
 
 // ── Config ───────────────────────────────────────────────────────────────────
@@ -17,7 +24,6 @@ EnsureFirewallRule(config.Port);
 static void EnsureFirewallRule(int port)
 {
     const string name = "Stream Deck Daemon";
-    // Remove stale rule (wrong port etc.) then add fresh — silently.
     Run("netsh", $"advfirewall firewall delete rule name=\"{name}\"");
     var result = Run("netsh", $"advfirewall firewall add rule name=\"{name}\" dir=in action=allow protocol=TCP localport={port} profile=any");
     Console.WriteLine(result == 0
@@ -62,4 +68,17 @@ try
 catch (OperationCanceledException) { }
 
 Console.WriteLine("Goodbye.");
+await logWriter.DisposeAsync();
 return 0;
+
+// ── TeeWriter ─────────────────────────────────────────────────────────────────
+sealed class TeeWriter(TextWriter a, TextWriter b) : TextWriter
+{
+    public override System.Text.Encoding Encoding => a.Encoding;
+    public override void Write(char value)          { a.Write(value);          b.Write(value); }
+    public override void Write(string? value)       { a.Write(value);          b.Write(value); }
+    public override void WriteLine(string? value)   { a.WriteLine(value);      b.WriteLine(value); }
+    public override void WriteLine()                { a.WriteLine();           b.WriteLine(); }
+    public override void Flush()                    { a.Flush();               b.Flush(); }
+    protected override void Dispose(bool disposing) { if (disposing) { a.Dispose(); b.Dispose(); } base.Dispose(disposing); }
+}

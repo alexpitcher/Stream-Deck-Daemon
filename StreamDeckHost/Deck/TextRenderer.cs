@@ -12,8 +12,10 @@ namespace StreamDeckHost.Deck;
 /// </summary>
 internal static class TextRenderer
 {
-    private static readonly Color Background = Color.FromArgb(20, 30, 60);
-    private static readonly Color Foreground = Color.White;
+    private static readonly Color Background     = Color.FromArgb(20, 30, 60);
+    private static readonly Color Foreground     = Color.White;
+    private static readonly Color GreyBackground = Color.FromArgb(35, 35, 35);
+    private static readonly Color GreyForeground = Color.FromArgb(85, 85, 85);
 
     /// <summary>
     /// Produce a <see cref="KeyBitmap"/> containing <paramref name="label"/> centred
@@ -64,6 +66,33 @@ internal static class TextRenderer
 
         return ToBgr24KeyBitmap(dst, keySize);
     }
+
+    /// <summary>Dimmed version of <paramref name="label"/> on a dark grey background — used for greyed-out buttons.</summary>
+    public static KeyBitmap RenderGrey(string? label, int keySize = 72)
+    {
+        using var bmp = new Bitmap(keySize, keySize, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(GreyBackground);
+            if (!string.IsNullOrEmpty(label))
+            {
+                using var font   = new Font("Segoe UI", 13f, FontStyle.Bold, GraphicsUnit.Point);
+                using var brush  = new SolidBrush(GreyForeground);
+                using var format = new StringFormat
+                {
+                    Alignment     = StringAlignment.Center,
+                    LineAlignment = StringAlignment.Center,
+                    Trimming      = StringTrimming.EllipsisCharacter,
+                };
+                g.DrawString(label, font, brush, new RectangleF(2, 2, keySize - 4, keySize - 4), format);
+            }
+        }
+        return ToBgr24KeyBitmap(bmp, keySize);
+    }
+
+    /// <summary>Solid black key — used to clear a released button slot.</summary>
+    public static KeyBitmap RenderBlank(int keySize = 72) =>
+        KeyBitmap.Create.FromBgr24Array(keySize, keySize, new byte[keySize * keySize * 3]);
 
     // Shared pixel-extraction helper.
     private static KeyBitmap ToBgr24KeyBitmap(Bitmap bmp, int keySize)
